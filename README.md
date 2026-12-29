@@ -581,11 +581,18 @@ assertions:
 - Earlier 3–12 policy figures previously recorded in this README (at commit
   `b3561d6ec49458901b80e8fb7ab857fcff0a0adf`) are historical only, not results
   for this 3–15 policy or `product_editing_allowed_by_schema`.
-- Post-update validation counts for the 3–15 policy and
-  `product_editing_allowed_by_schema`: **pending coordinator integration.** The
-  native unittest count, native test process exit code, and CLI
-  subprocess/status breakdown will be recorded only after integration; no
-  post-update counts are claimed here yet.
+- Post-update integrated native test counts for the 3–15 policy and
+  `product_editing_allowed_by_schema`:
+  - Command:
+    `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
+  - Result: `Ran 38 tests in 17.104s — OK`; native test process exit code `0`
+    (`NATIVE_UNITTEST_RC=0`).
+  - Native CLI subprocess summary: `total=462`, `exit_0=97`, `exit_2=36`,
+    `exit_3=329`; typed statuses: `status_pass=89`, `status_idle_ok=8`,
+    `status_blocked_understaffed=15`, `status_blocked_needs_user_choice=7`,
+    `status_blocked_cap=14`, `status_invalid_input=329`;
+    `stderr_nonempty=0`, `stdout_oversize=0`.
+  - Symlink/FIFO tests ran and passed on this Linux host (no skips).
 
 What this does **not** prove: model adherence, global installation, existing
 threads refreshing, real worker liveness, real grant authenticity, source/
