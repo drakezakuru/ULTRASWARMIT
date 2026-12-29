@@ -29,7 +29,7 @@ RESULT_SCHEMA = "ultraswarmit.roster_gate.result.v1"
 PROOF_SCOPE = "schema_and_consistency_only"
 
 MIN_WORKERS = 3
-MAX_WORKERS = 6
+MAX_WORKERS = 12
 MIN_TASK_UNITS = 3
 MAX_TASK_UNITS = 16
 MAX_ROSTER_ENTRIES = 16
@@ -912,11 +912,11 @@ def _evaluate_document(doc):
     if valid_count > MAX_WORKERS:
         result["status"] = "blocked_cap"
         result["exit_code"] = 2
-        result["next_action"] = "reduce_to_at_most_6"
+        result["next_action"] = "reduce_to_at_most_12"
         result["diagnostic"] = (
             "SQUAD CAP VIOLATION: "
             + str(valid_count)
-            + " real workers > 6. Next: reduce to at most 6 distinct meaningful workers; no product edits."
+            + " real workers > 12. Next: reduce to at most 12 distinct meaningful workers; no product edits."
         )
         return result, 2
 
@@ -952,7 +952,7 @@ def _evaluate_document(doc):
     result["diagnostic"] = (
         "SQUAD GATE PASS: "
         + str(valid_count)
-        + " valid active workers; 3-6 cap and task-unit coverage respected."
+        + " valid active workers; 3-12 cap and task-unit coverage respected."
     )
     return result, 0
 

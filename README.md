@@ -10,8 +10,8 @@ helper is [`scripts/roster_gate.py`](scripts/roster_gate.py).
 ## Honest claim and proof scope
 
 The roster gate is a small, standard-library, read-only **normalized JSON
-schema and consistency checker** for the ULTRASWARMIT 3–6 worker / 3-task-unit
-gate. Every result includes:
+schema and consistency checker** for the ULTRASWARMIT 3–12 worker (minimum 3,
+maximum 12) / 3-task-unit gate. Every result includes:
 
 ```json
 "proof_scope": "schema_and_consistency_only"
@@ -46,6 +46,18 @@ That proof scope is deliberate and literal:
   provider/service health claims, guessed source hashes, guessed paths,
   direct owner/root database reads, credential/key reads, external
   provider/catalog checks, or extra spend are included here.
+
+### Policy range vs local factory limits
+
+ULTRASWARMIT roster policy for active work is **three to twelve (3–12) valid
+active countable workers: minimum 3, maximum 12**. The cap of 12 is a policy
+limit, not a throughput guarantee and not a universal platform cap. Local
+factory/executor defaults and limits are separate — for example
+`MAX_SPAWNS_PER_CALL=6` per call, `MAX_LIVE_CHILDREN=20`, and default executor
+`MAX_PARALLEL_CHILDREN=4` — and are not ULTRASWARMIT policy caps or universal
+hard caps; provider/server quota is unknown here. Obey actual local, host,
+and provider limits; never use the 12 policy cap to bypass them and never
+claim 12-worker throughput.
 
 ## Public readiness, activation, and limitations
 
@@ -137,7 +149,7 @@ and extra arguments all return bounded JSON `invalid_input` with error code
   Unknown fields, wrong types, type aliases, depth over 8, more than 4000
   JSON nodes, invalid UTF-8, and malformed JSON fail closed.
 - Output: deterministic 32 KiB-max JSON containing `schema`, `status`,
-  `exit_code`, `work_state`, `min_workers: 3`, `max_workers: 6`,
+  `exit_code`, `work_state`, `min_workers: 3`, `max_workers: 12`,
   `min_task_units: 3`, `policy`, `proof_scope`, `valid_worker_count`, bounded
   `valid_workers` (only `thread_id`, `role_kind`, `task_unit_id`,
   `request_id`), `task_unit_count`, bounded `excluded` (`thread_id`,
@@ -154,11 +166,11 @@ counted). After validation passes, the deterministic hierarchy is:
 
 | `status` | exit | Meaning / `next_action` |
 | --- | ---: | --- |
-| `blocked_cap` | 2 | After schema/evaluation validity, active work has **more than 6 distinct valid workers**. This beats a declared constraint: 7 valid workers + `no_genuine_three_way_split` returns `blocked_cap` with actual valid count 7 (never truncated). `next_action: reduce_to_at_most_6`. |
-| `invalid_input` (`CONSTRAINT_CONTRADICTS_ROSTER`) | 3 | Active **3–6 valid workers** with an explicit `no_genuine_three_way_split` constraint. Never passes and never hides a valid roster behind a constraint. `next_action: fix_input`. |
+| `blocked_cap` | 2 | After schema/evaluation validity, active work has **more than 12 distinct valid workers**. This beats a declared constraint: 13 valid workers + `no_genuine_three_way_split` returns `blocked_cap` with actual valid count 13 (never truncated). Diagnostic: `SQUAD CAP VIOLATION: <N> real workers > 12. Next: reduce to at most 12 distinct meaningful workers; no product edits.` `next_action: reduce_to_at_most_12`. |
+| `invalid_input` (`CONSTRAINT_CONTRADICTS_ROSTER`) | 3 | Active **3–12 valid workers** with an explicit `no_genuine_three_way_split` constraint. Never passes and never hides a valid roster behind a constraint. `next_action: fix_input`. |
 | `blocked_needs_user_choice` | 2 | Active **0–2 valid workers** with an explicit typed `no_genuine_three_way_split` constraint. Distinct human-decision blocker; ask the human to clarify scope or split; do not invent units. `next_action: ask_human_clarification`. |
 | `blocked_understaffed` | 2 | Active **0–2 valid workers**, no constraint, no schema/consistency error. `diagnostic` is exactly once: `SQUAD VIOLATION: <N> real workers < 3. Next: delegate distinct bounded tasks or ask the human; no product edits.` (`<N>` is the actual valid count 0/1/2). `next_action: delegate_distinct_tasks_or_ask_human`. Only task discovery/clarification/bounded delegation; no product edits or fake future workers. |
-| `pass` | 0 | Active work with 3–6 valid distinct workers, matching distinct task units, no constraint/schema error. `next_action: proceed`. |
+| `pass` | 0 | Active work with 3–12 valid distinct workers, matching distinct task units, no constraint/schema error. `next_action: proceed`. |
 | `idle_ok` | 0 | `work_state: "idle"` with 0 active countable workers and no task units/grant/constraint. Inactive/excluded entries with `assignment: null` may be excluded. `next_action: idle`. |
 | `invalid_input` | 3 | Malformed/oversize JSON, unsupported file type/symlink, bad schema/types/booleans, duplicate keys/numbers/NaN/Infinity, duplicate IDs/goals/requests/task units/branches/worktrees/overlapping ownership, idle with active countable worker or task units, inactive countable assignment metadata, unknown metadata/role/task unit, UI contradiction when explicitly supplied, missing required default branch, or other consistency error. `next_action: fix_input`. |
 
@@ -185,6 +197,12 @@ strings, booleans, arrays, objects, and `null`; every number fails.
 | `constraint` | active: `null` or exact `{"kind":"no_genuine_three_way_split","detail":"<bounded nonempty text 1-280>"}`; idle: must be `null` |
 | `task_units` | array, max 16; idle must be empty. Each exact keys `id`, `goal`, `expected_evidence` (bounded declared text; IDs and normalized goals unique). See coverage rule below. |
 | `roster` | array, max 16; each entry exact keys below |
+
+The 16-entry array bounds are strict schema limits, not the policy range. They
+accommodate 12 valid workers/12 distinct units (plus up to four further roster
+entries) and let 13–16 valid entries reach the separate `blocked_cap`
+evaluation; more than 16 roster entries or task units fail schema validation
+(`TOO_MANY_ROSTER_ENTRIES`/`TOO_MANY_TASK_UNITS`).
 
 ### Roster entry keys
 
@@ -303,13 +321,13 @@ Required: `thread_id`, `role`, `activeTurn`, `delegation`, `status`,
 - For an active **pass/cap** roster (at least 3 valid workers), there must be
   at least one distinct valid task unit per valid active countable worker and
   a minimum of three distinct valid task units: required units =
-  `max(3, valid_worker_count)`. Example: 4 valid workers/4 matching units and
-  5/5 pass; 6/6 and 7/7 meet coverage (7/7 then hits the >6 cap); 4 workers
-  with only 3 units fails closed (`UNKNOWN_TASK_UNIT` or
-  `DUPLICATE_TASK_UNIT`); 7 workers with only 6 units fails closed instead of
-  silently capping/truncating. Extra unused valid units
-  above the floor (for example 3 workers/4 units) are allowed. No padding by
-  repeating roles or inventing units is accepted.
+  `max(3, valid_worker_count)`. Example: 4/4, 5/5, 6/6, and 12/12 matching
+  workers/units pass; 13/13 meets coverage and then hits the >12 cap
+  (`blocked_cap`); 4 workers with only 3 units fails closed
+  (`UNKNOWN_TASK_UNIT` or `DUPLICATE_TASK_UNIT`); 13 workers with only 12
+  units fails closed instead of silently capping/truncating. Extra unused
+  valid units above the floor (for example 3 workers/4 units) are allowed.
+  No padding by repeating roles or inventing units is accepted.
 - Below 3 valid workers, the staff/user-choice blockers above apply before a
   pass is possible; one valid worker still needs a valid referenced unit.
 - Normalizer goals/objectives are only associated by declared `task_unit_id`
@@ -499,12 +517,13 @@ assertions:
 - zero genuine work (`idle` empty) is `idle_ok` exit 0; idle with excluded
   inactive entries stays valid; idle with active countable worker, task units,
   grant, or constraint fails; active 0/1/2 valid workers returns
-  `blocked_understaffed` exit 2 with the exact diagnostic; 3–6 + explicit
+  `blocked_understaffed` exit 2 with the exact diagnostic; 3–12 + explicit
   constraint returns `invalid_input CONSTRAINT_CONTRADICTS_ROSTER` exit 3;
-  below-3 + constraint returns `blocked_needs_user_choice` exit 2; 7 valid +
-  constraint returns `blocked_cap` exit 2 (cap beats constraint, count 7 not
-  truncated); 6 valid passes; 6/6 and 4/4 and 5/5 task-unit coverage pass;
-  insufficient units fail closed; >16 roster/task units and >16 paths fail;
+  below-3 + constraint returns `blocked_needs_user_choice` exit 2; 13 valid +
+  constraint returns `blocked_cap` exit 2 (cap beats constraint, count 13 not
+  truncated); 12 valid passes; 12/12, 6/6, 4/4 and 5/5 task-unit coverage
+  pass; 13/13 counts then hits `blocked_cap`; insufficient units fail closed;
+  >16 roster/task units and >16 paths fail;
 - strict JSON duplicate keys, `NaN`/`Infinity`/`-Infinity`, numbers/floats,
   invalid UTF-8, malformed JSON, depth/node caps, exact 64 KiB valid input and
   65537-byte rejection for stdin and file, symlink/FIFO/directory/missing
@@ -514,17 +533,32 @@ assertions:
   no cwd writes, bounded deterministic redacted output, static AST allowed-
   imports/read-only call hygiene (source assertion, not runtime certification).
 
-**Validation results (actual local runs after corrective rewrite):**
+**Validation results:**
 
-- Command:
-  `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
-- Result: `Ran 29 tests in 10.968s — OK`; native test process exit code `0`
-  (`NATIVE_TEST_RC=0`).
-- Native CLI subprocess summary: `total=288`, `exit_0=38`, `exit_2=19`,
-  `exit_3=231`; typed statuses: `pass=33`, `idle_ok=5`,
-  `blocked_understaffed=9`, `blocked_needs_user_choice=4`, `blocked_cap=6`,
-  `invalid_input=231`; `stderr_nonempty=0`, `stdout_oversize=0`.
-- Symlink/FIFO tests ran and passed on this Linux host (no skips).
+- Historical baseline before the 3–12 policy update (recorded in baseline
+  commit `eaada9388053a02431d1b302b570abcad3ea7c75`; it validates the earlier
+  3–6 policy only and is not a post-update result):
+  - Command:
+    `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
+  - Recorded result: `Ran 29 tests in 10.968s — OK`; native test process exit
+    code `0` (`NATIVE_TEST_RC=0`).
+  - Recorded native CLI subprocess summary: `total=288`, `exit_0=38`,
+    `exit_2=19`, `exit_3=231`; typed statuses: `pass=33`, `idle_ok=5`,
+    `blocked_understaffed=9`, `blocked_needs_user_choice=4`,
+    `blocked_cap=6`, `invalid_input=231`; `stderr_nonempty=0`,
+    `stdout_oversize=0`.
+  - Symlink/FIFO tests ran and passed on that Linux host (no skips).
+- Post-update integrated native test counts for the 3–12 policy:
+  - Command:
+    `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
+  - Result: `Ran 36 tests in 26.448s — OK`; native test process exit code `0`
+    (`NATIVE_UNITTEST_RC=0`).
+  - Native CLI subprocess summary: `total=420`, `exit_0=75`, `exit_2=35`,
+    `exit_3=310`; typed statuses: `status_pass=68`, `status_idle_ok=7`,
+    `status_blocked_understaffed=12`, `status_blocked_needs_user_choice=4`,
+    `status_blocked_cap=19`, `status_invalid_input=310`;
+    `stderr_nonempty=0`, `stdout_oversize=0`.
+  - Symlink/FIFO tests ran and passed on this Linux host (no skips).
 
 What this does **not** prove: model adherence, global installation, existing
 threads refreshing, real worker liveness, real grant authenticity, source/
