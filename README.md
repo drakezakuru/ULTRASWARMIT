@@ -10,8 +10,8 @@ helper is [`scripts/roster_gate.py`](scripts/roster_gate.py).
 ## Honest claim and proof scope
 
 The roster gate is a small, standard-library, read-only **normalized JSON
-schema and consistency checker** for the ULTRASWARMIT 3–12 worker (minimum 3,
-maximum 12) / 3-task-unit gate. Every result includes:
+schema and consistency checker** for the ULTRASWARMIT 3–15 worker (minimum 3,
+maximum 15) / 3-task-unit gate. Every result includes:
 
 ```json
 "proof_scope": "schema_and_consistency_only"
@@ -34,7 +34,17 @@ That proof scope is deliberate and literal:
 - The helper cannot observe River, call a River API, spawn workers, assign
   threads, or check provider/model availability. A caller must explicitly
   normalize observed `read_thread` / state facts into the schema and invoke
-  the helper; this is not a hidden RPC bridge, daemon, hook, or auto-spawner.
+  the helper; this is not a hidden RPC bridge, continuous daemon, plugin,
+  hook, auto-spawner, or tool-spawn interceptor, and no remote
+  auto-punishment, global permission, or performance guarantee is claimed.
+- `product_editing_allowed_by_schema` is an additive schema-derived exact JSON
+  boolean in the output: `true` only for `status: "pass"`, `false` for
+  `idle_ok` and every `blocked_*`/`invalid_input` result. It is **not** owner
+  authorization, **not** live-state corroboration, and **not** a guarantee of
+  editing permission. Fresh native observations and explicit GO from
+  coordinator/Root are still required before editing a new task or batch. An
+  old pass is never reused for a new task; `idle_ok` means closure—not
+  editing-green; blocked/invalid results do not permit product edits.
 - No text, Markdown, JSON helper, or policy alone guarantees global compliance
   or model behavior. There is **no OS auto hook** forcing the tool command.
   Running the helper before product edits must be wired into the relevant
@@ -49,15 +59,15 @@ That proof scope is deliberate and literal:
 
 ### Policy range vs local factory limits
 
-ULTRASWARMIT roster policy for active work is **three to twelve (3–12) valid
-active countable workers: minimum 3, maximum 12**. The cap of 12 is a policy
-limit, not a throughput guarantee and not a universal platform cap. Local
-factory/executor defaults and limits are separate — for example
-`MAX_SPAWNS_PER_CALL=6` per call, `MAX_LIVE_CHILDREN=20`, and default executor
-`MAX_PARALLEL_CHILDREN=4` — and are not ULTRASWARMIT policy caps or universal
-hard caps; provider/server quota is unknown here. Obey actual local, host,
-and provider limits; never use the 12 policy cap to bypass them and never
-claim 12-worker throughput.
+ULTRASWARMIT roster policy for active work is **three to fifteen (3–15) valid
+active countable workers: minimum 3, maximum 15**. The cap of 15 is a
+roster-policy ceiling only, not a mandatory roster size, throughput guarantee,
+or universal platform cap. Local factory/executor defaults and limits are
+separate — for example `MAX_SPAWNS_PER_CALL=6` per call,
+`MAX_LIVE_CHILDREN=20`, and default executor `MAX_PARALLEL_CHILDREN=4` — and
+are not ULTRASWARMIT policy caps or universal hard caps; provider/server quota
+is unknown here. Obey actual local, host, and provider limits; never use the
+15 policy cap to bypass them and never claim 15-worker throughput.
 
 ## Public readiness, activation, and limitations
 
@@ -78,7 +88,12 @@ claim 12-worker throughput.
   with the roster it actually observed before product edits. That is
   instruction enforcement, not an OS-level or River-engine-enforced hook. The
   helper does not auto-capture state, does not auto-start when a worker is
-  spawned, and does not make spawning happen.
+  spawned, and does not make spawning happen. Even a helper `pass` with
+  `product_editing_allowed_by_schema: true` is not owner authorization or
+  live-state corroboration; fresh native observations and explicit GO from
+  coordinator/Root remain required before editing a new task or batch, an old
+  pass is never reused for a new task, and `idle_ok` means closure—not
+  editing-green.
 - State metadata passed to the helper establishes only the caller's claim.
   It is not cryptographic authorization and does not prove liveness.
 - Retiring finished workers and reducing to legitimate idle with `0` valid
@@ -149,34 +164,47 @@ and extra arguments all return bounded JSON `invalid_input` with error code
   Unknown fields, wrong types, type aliases, depth over 8, more than 4000
   JSON nodes, invalid UTF-8, and malformed JSON fail closed.
 - Output: deterministic 32 KiB-max JSON containing `schema`, `status`,
-  `exit_code`, `work_state`, `min_workers: 3`, `max_workers: 12`,
-  `min_task_units: 3`, `policy`, `proof_scope`, `valid_worker_count`, bounded
-  `valid_workers` (only `thread_id`, `role_kind`, `task_unit_id`,
-  `request_id`), `task_unit_count`, bounded `excluded` (`thread_id`,
-  `reason`), `errors` (capped bounded codes/fields/thread IDs), `next_action`,
-  and `diagnostic`. Raw goals, objectives, evidence, scopes, grant references,
-  message contents, and full payloads are not echoed; no tracebacks or secrets
-  are logged; stderr remains empty for normal CLI outcomes (including invalid
-  input).
+  `exit_code`, `work_state`, `min_workers: 3`, `max_workers: 15`,
+  `min_task_units: 3`, `policy`, `proof_scope`,
+  `product_editing_allowed_by_schema` (additive exact boolean: `true` only
+  for `pass`, `false` for `idle_ok` and every blocked/invalid result),
+  `valid_worker_count`, bounded `valid_workers` (only `thread_id`,
+  `role_kind`, `task_unit_id`, `request_id`), `task_unit_count`, bounded
+  `excluded` (`thread_id`, `reason`), `errors` (capped bounded
+  codes/fields/thread IDs), `next_action`, and `diagnostic`. The new boolean
+  is output-only; the exact-key input schema is unchanged. Raw goals,
+  objectives, evidence, scopes, grant references, message contents, and full
+  payloads are not echoed; no tracebacks or secrets are logged; stderr remains
+  empty for normal CLI outcomes (including invalid input).
 
 ### Typed results, hierarchy, and native exit codes
 
 Schema/evaluation errors always fail first (`invalid_input`, exit 3, no workers
 counted). After validation passes, the deterministic hierarchy is:
 
-| `status` | exit | Meaning / `next_action` |
-| --- | ---: | --- |
-| `blocked_cap` | 2 | After schema/evaluation validity, active work has **more than 12 distinct valid workers**. This beats a declared constraint: 13 valid workers + `no_genuine_three_way_split` returns `blocked_cap` with actual valid count 13 (never truncated). Diagnostic: `SQUAD CAP VIOLATION: <N> real workers > 12. Next: reduce to at most 12 distinct meaningful workers; no product edits.` `next_action: reduce_to_at_most_12`. |
-| `invalid_input` (`CONSTRAINT_CONTRADICTS_ROSTER`) | 3 | Active **3–12 valid workers** with an explicit `no_genuine_three_way_split` constraint. Never passes and never hides a valid roster behind a constraint. `next_action: fix_input`. |
-| `blocked_needs_user_choice` | 2 | Active **0–2 valid workers** with an explicit typed `no_genuine_three_way_split` constraint. Distinct human-decision blocker; ask the human to clarify scope or split; do not invent units. `next_action: ask_human_clarification`. |
-| `blocked_understaffed` | 2 | Active **0–2 valid workers**, no constraint, no schema/consistency error. `diagnostic` is exactly once: `SQUAD VIOLATION: <N> real workers < 3. Next: delegate distinct bounded tasks or ask the human; no product edits.` (`<N>` is the actual valid count 0/1/2). `next_action: delegate_distinct_tasks_or_ask_human`. Only task discovery/clarification/bounded delegation; no product edits or fake future workers. |
-| `pass` | 0 | Active work with 3–12 valid distinct workers, matching distinct task units, no constraint/schema error. `next_action: proceed`. |
-| `idle_ok` | 0 | `work_state: "idle"` with 0 active countable workers and no task units/grant/constraint. Inactive/excluded entries with `assignment: null` may be excluded. `next_action: idle`. |
-| `invalid_input` | 3 | Malformed/oversize JSON, unsupported file type/symlink, bad schema/types/booleans, duplicate keys/numbers/NaN/Infinity, duplicate IDs/goals/requests/task units/branches/worktrees/overlapping ownership, idle with active countable worker or task units, inactive countable assignment metadata, unknown metadata/role/task unit, UI contradiction when explicitly supplied, missing required default branch, or other consistency error. `next_action: fix_input`. |
+| `status` | exit | `product_editing_allowed_by_schema` | Meaning / `next_action` |
+| --- | ---: | --- | --- |
+| `blocked_cap` | 2 | `false` | After schema/evaluation validity, active work has **more than 15 distinct valid workers**. This beats a declared constraint: 16 valid workers + `no_genuine_three_way_split` returns `blocked_cap` with actual valid count 16 (never truncated). Diagnostic: `SQUAD CAP VIOLATION: <N> real workers > 15. Next: reduce to at most 15 distinct meaningful workers; no product edits.` `next_action: reduce_to_at_most_15`. |
+| `invalid_input` (`CONSTRAINT_CONTRADICTS_ROSTER`) | 3 | `false` | Active **3–15 valid workers** with an explicit `no_genuine_three_way_split` constraint. Never passes and never hides a valid roster behind a constraint. `next_action: fix_input`. |
+| `blocked_needs_user_choice` | 2 | `false` | Active **0–2 valid workers** with an explicit typed `no_genuine_three_way_split` constraint. Distinct human-decision blocker; ask the human to clarify scope or split; do not invent units. `next_action: ask_human_clarification`. |
+| `blocked_understaffed` | 2 | `false` | Active **0–2 valid workers**, no constraint, no schema/consistency error. `diagnostic` is exactly once: `SQUAD VIOLATION: <N> real workers < 3. Next: delegate distinct bounded tasks or ask the human; no product edits.` (`<N>` is the actual valid count 0/1/2). `next_action: delegate_distinct_tasks_or_ask_human`. Only task discovery/clarification/bounded delegation; no product edits or fake future workers. |
+| `pass` | 0 | `true` | Active work with 3–15 valid distinct workers, matching distinct task units, no constraint/schema error. `next_action: proceed`. |
+| `idle_ok` | 0 | `false` | `work_state: "idle"` with 0 active countable workers and no task units/grant/constraint. Inactive/excluded entries with `assignment: null` may be excluded. `next_action: idle`. Closure only, not editing-green. |
+| `invalid_input` | 3 | `false` | Malformed/oversize JSON, unsupported file type/symlink, bad schema/types/booleans, duplicate keys/numbers/NaN/Infinity, duplicate IDs/goals/requests/task units/branches/worktrees/overlapping ownership, idle with active countable worker or task units, inactive countable assignment metadata, unknown metadata/role/task unit, UI contradiction when explicitly supplied, missing required default branch, or other consistency error. `next_action: fix_input`. |
+
+`product_editing_allowed_by_schema` is the additive schema-derived output
+boolean: `true` only for `status: "pass"`; `false` for `idle_ok` and every
+blocked/invalid result. It is **not** owner authorization, **not** live-state
+corroboration, and **not** a guarantee of editing permission. Even a `pass`
+with `true` still requires fresh native observations and explicit GO from
+coordinator/Root before editing a new task or batch; an old pass is never
+reused for a new task, `idle_ok` means closure—not editing-green, and no
+blocked/invalid result permits product edits.
 
 Exit 0 only for `pass` or `idle_ok`; exit 2 only for typed `blocked_*`;
-exit 3 for `invalid_input`. Helper availability/tool failures must be reported
-as blockers, never massaged green.
+exit 3 for `invalid_input`. The schema boolean is `true` only on exit 0
+`pass`, not on exit 0 `idle_ok` or any nonzero result. Helper availability/tool
+failures must be reported as blockers, never massaged green.
 
 ## Normalized schema v1
 
@@ -199,8 +227,8 @@ strings, booleans, arrays, objects, and `null`; every number fails.
 | `roster` | array, max 16; each entry exact keys below |
 
 The 16-entry array bounds are strict schema limits, not the policy range. They
-accommodate 12 valid workers/12 distinct units (plus up to four further roster
-entries) and let 13–16 valid entries reach the separate `blocked_cap`
+accommodate 15 valid workers/15 distinct units (plus up to one further roster
+entry) and let a 16th valid entry reach the separate `blocked_cap`
 evaluation; more than 16 roster entries or task units fail schema validation
 (`TOO_MANY_ROSTER_ENTRIES`/`TOO_MANY_TASK_UNITS`).
 
@@ -321,10 +349,10 @@ Required: `thread_id`, `role`, `activeTurn`, `delegation`, `status`,
 - For an active **pass/cap** roster (at least 3 valid workers), there must be
   at least one distinct valid task unit per valid active countable worker and
   a minimum of three distinct valid task units: required units =
-  `max(3, valid_worker_count)`. Example: 4/4, 5/5, 6/6, and 12/12 matching
-  workers/units pass; 13/13 meets coverage and then hits the >12 cap
+  `max(3, valid_worker_count)`. Example: 4/4, 5/5, 6/6, and 15/15 matching
+  workers/units pass; 16/16 meets coverage and then hits the >15 cap
   (`blocked_cap`); 4 workers with only 3 units fails closed
-  (`UNKNOWN_TASK_UNIT` or `DUPLICATE_TASK_UNIT`); 13 workers with only 12
+  (`UNKNOWN_TASK_UNIT` or `DUPLICATE_TASK_UNIT`); 16 workers with only 15
   units fails closed instead of silently capping/truncating. Extra unused
   valid units above the floor (for example 3 workers/4 units) are allowed.
   No padding by repeating roles or inventing units is accepted.
@@ -517,13 +545,15 @@ assertions:
 - zero genuine work (`idle` empty) is `idle_ok` exit 0; idle with excluded
   inactive entries stays valid; idle with active countable worker, task units,
   grant, or constraint fails; active 0/1/2 valid workers returns
-  `blocked_understaffed` exit 2 with the exact diagnostic; 3–12 + explicit
+  `blocked_understaffed` exit 2 with the exact diagnostic; 3–15 + explicit
   constraint returns `invalid_input CONSTRAINT_CONTRADICTS_ROSTER` exit 3;
-  below-3 + constraint returns `blocked_needs_user_choice` exit 2; 13 valid +
-  constraint returns `blocked_cap` exit 2 (cap beats constraint, count 13 not
-  truncated); 12 valid passes; 12/12, 6/6, 4/4 and 5/5 task-unit coverage
-  pass; 13/13 counts then hits `blocked_cap`; insufficient units fail closed;
-  >16 roster/task units and >16 paths fail;
+  below-3 + constraint returns `blocked_needs_user_choice` exit 2; 16 valid +
+  constraint returns `blocked_cap` exit 2 (cap beats constraint, count 16 not
+  truncated); 15 valid passes; 15/15, 6/6, 4/4 and 5/5 task-unit coverage
+  pass; 16/16 counts then hits `blocked_cap`; insufficient units fail closed;
+  >16 roster/task units and >16 paths fail; the additive
+  `product_editing_allowed_by_schema` boolean is exact JSON `true` only for
+  `pass` and `false` for `idle_ok` and every blocked/invalid result;
 - strict JSON duplicate keys, `NaN`/`Infinity`/`-Infinity`, numbers/floats,
   invalid UTF-8, malformed JSON, depth/node caps, exact 64 KiB valid input and
   65537-byte rejection for stdin and file, symlink/FIFO/directory/missing
@@ -535,9 +565,9 @@ assertions:
 
 **Validation results:**
 
-- Historical baseline before the 3–12 policy update (recorded in baseline
+- Historical baseline before earlier policy updates (recorded in baseline
   commit `eaada9388053a02431d1b302b570abcad3ea7c75`; it validates the earlier
-  3–6 policy only and is not a post-update result):
+  3–6 policy only and is not a result for the 3–12 or 3–15 policies):
   - Command:
     `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
   - Recorded result: `Ran 29 tests in 10.968s — OK`; native test process exit
@@ -548,17 +578,14 @@ assertions:
     `blocked_cap=6`, `invalid_input=231`; `stderr_nonempty=0`,
     `stdout_oversize=0`.
   - Symlink/FIFO tests ran and passed on that Linux host (no skips).
-- Post-update integrated native test counts for the 3–12 policy:
-  - Command:
-    `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
-  - Result: `Ran 36 tests in 26.448s — OK`; native test process exit code `0`
-    (`NATIVE_UNITTEST_RC=0`).
-  - Native CLI subprocess summary: `total=420`, `exit_0=75`, `exit_2=35`,
-    `exit_3=310`; typed statuses: `status_pass=68`, `status_idle_ok=7`,
-    `status_blocked_understaffed=12`, `status_blocked_needs_user_choice=4`,
-    `status_blocked_cap=19`, `status_invalid_input=310`;
-    `stderr_nonempty=0`, `stdout_oversize=0`.
-  - Symlink/FIFO tests ran and passed on this Linux host (no skips).
+- Earlier 3–12 policy figures previously recorded in this README (at commit
+  `b3561d6ec49458901b80e8fb7ab857fcff0a0adf`) are historical only, not results
+  for this 3–15 policy or `product_editing_allowed_by_schema`.
+- Post-update validation counts for the 3–15 policy and
+  `product_editing_allowed_by_schema`: **pending coordinator integration.** The
+  native unittest count, native test process exit code, and CLI
+  subprocess/status breakdown will be recorded only after integration; no
+  post-update counts are claimed here yet.
 
 What this does **not** prove: model adherence, global installation, existing
 threads refreshing, real worker liveness, real grant authenticity, source/
