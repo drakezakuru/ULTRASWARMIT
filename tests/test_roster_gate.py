@@ -44,9 +44,13 @@ RESULT_SCHEMA = "ultraswarmit.roster_gate.result.v1"
 PROOF_SCOPE = "schema_and_consistency_only"
 MAX_INPUT_BYTES = 65536
 MAX_OUTPUT_BYTES = 32768
+MIN_WORKERS = 3
+MAX_WORKERS = 12
+MIN_TASK_UNITS = 3
 MAX_ROSTER_ENTRIES = 16
 MAX_TASK_UNITS = 16
 MAX_PATHS_PER_WORKER = 16
+MIXED_ROLES = ("writer", "writer", "test", "audit")
 UNDERSTAFFED_TEMPLATE = (
     "SQUAD VIOLATION: <N> real workers < 3. Next: delegate distinct bounded "
     "tasks or ask the human; no product edits."
@@ -74,7 +78,7 @@ NEXT_FOR_STATUS = {
     "idle_ok": "idle",
     "blocked_understaffed": "delegate_distinct_tasks_or_ask_human",
     "blocked_needs_user_choice": "ask_human_clarification",
-    "blocked_cap": "reduce_to_at_most_6",
+    "blocked_cap": "reduce_to_at_most_12",
     "invalid_input": "fix_input",
 }
 NAMES = (
@@ -371,12 +375,16 @@ class RosterGateTests(unittest.TestCase):
         self.assertEqual(obj["exit_code"], rc)
         self.assertEqual(obj["schema"], RESULT_SCHEMA)
         self.assertEqual(obj["proof_scope"], PROOF_SCOPE)
-        self.assertEqual(obj["min_workers"], 3)
-        self.assertEqual(obj["max_workers"], 6)
-        self.assertEqual(obj["min_task_units"], 3)
+        self.assertEqual(obj["min_workers"], MIN_WORKERS)
+        self.assertEqual(obj["max_workers"], MAX_WORKERS)
+        self.assertEqual(obj["min_task_units"], MIN_TASK_UNITS)
         self.assertEqual(
             obj["policy"],
-            {"min_workers": 3, "max_workers": 6, "min_task_units": 3},
+            {
+                "min_workers": MIN_WORKERS,
+                "max_workers": MAX_WORKERS,
+                "min_task_units": MIN_TASK_UNITS,
+            },
         )
         self.assertEqual(obj["next_action"], NEXT_FOR_STATUS[status])
         self.assertIn("work_state", obj)
@@ -410,6 +418,21 @@ class RosterGateTests(unittest.TestCase):
         self.assertEqual(obj["diagnostic"], expected)
         self.assertEqual(obj["diagnostic"].count("SQUAD VIOLATION:"), 1)
         self.assertNotIn("again", obj["diagnostic"].lower())
+        return obj
+
+    def assertBlockedCap(self, result, count):
+        self.assertGreater(count, MAX_WORKERS)
+        obj = self.assertResult(result, 2, "blocked_cap")
+        self.assertEqual(obj["valid_worker_count"], count)
+        self.assertEqual(len(obj["valid_workers"]), count)
+        self.assertEqual(obj["next_action"], "reduce_to_at_most_12")
+        self.assertIn(str(count), obj["diagnostic"])
+        self.assertIn("> 12", obj["diagnostic"])
+        self.assertIn("at most 12", obj["diagnostic"])
+        self.assertNotIn("> 6", obj["diagnostic"])
+        self.assertNotIn("at most 6", obj["diagnostic"])
+        self.assertNotIn("SQUAD VIOLATION", obj["diagnostic"])
+        self.assertNotIn("NEEDS USER CHOICE", obj["diagnostic"])
         return obj
 
     # ------------------------------------------------------------------
@@ -729,83 +752,102 @@ class RosterGateTests(unittest.TestCase):
         payload = make_payload(unit_count=3, constraint=make_constraint())
         self.assertInvalid(run_gate(payload), "CONSTRAINT_CONTRADICTS_ROSTER")
 
-        six_roles = ("writer", "writer", "test", "audit")
-        payload = make_payload(
-            roster=make_workers(6, roles=six_roles),
-            unit_count=6,
-            constraint=make_constraint(),
-        )
-        obj = self.assertInvalid(run_gate(payload), "CONSTRAINT_CONTRADICTS_ROSTER")
-        self.assertEqual(obj["status"], "invalid_input")
-        self.assertNotEqual(obj["status"], "blocked_needs_user_choice")
+        # Any valid roster inside the inclusive 3..12 band contradicts an
+        # explicit no_genuine_three_way_split constraint: invalid_input exit 3.
+        for workers in (3, 6, 7, 12):
+            payload = make_payload(
+                roster=make_workers(workers, roles=MIXED_ROLES),
+                unit_count=workers,
+                constraint=make_constraint(),
+            )
+            obj = self.assertInvalid(
+                run_gate(payload), "CONSTRAINT_CONTRADICTS_ROSTER"
+            )
+            self.assertEqual(obj["status"], "invalid_input")
+            self.assertNotEqual(obj["status"], "blocked_needs_user_choice")
+            self.assertEqual(obj["exit_code"], 3)
+            self.assertEqual(obj["next_action"], "fix_input")
+            self.assertEqual(obj["valid_worker_count"], 0)
+
+        # 13+ valid workers + explicit constraint => cap wins over the
+        # constraint contradiction: blocked_cap exit 2, actual count kept.
+        for workers in (13, 16):
+            payload = make_payload(
+                roster=make_workers(workers, roles=MIXED_ROLES),
+                unit_count=workers,
+                constraint=make_constraint(),
+            )
+            obj = self.assertBlockedCap(run_gate(payload), workers)
+            self.assertEqual(obj["task_unit_count"], workers)
+            self.assertEqual(obj["errors"], [])
 
         payload = make_payload(
-            roster=make_workers(7, roles=six_roles),
-            unit_count=7,
-            constraint=make_constraint(),
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
         )
-        obj = self.assertResult(run_gate(payload), 2, "blocked_cap")
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(len(obj["valid_workers"]), 12)
+        self.assertEqual(obj["task_unit_count"], 12)
+
+        # Valid 7 now passes inside the 3-12 band; the old frozen cap-6
+        # expectation is intentionally removed.
+        payload = make_payload(
+            roster=make_workers(7, roles=MIXED_ROLES),
+            unit_count=7,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
         self.assertEqual(obj["valid_worker_count"], 7)
         self.assertEqual(len(obj["valid_workers"]), 7)
-        self.assertIn("7 real workers > 6", obj["diagnostic"])
-        self.assertNotIn("SQUAD VIOLATION", obj["diagnostic"])
-        self.assertNotIn("NEEDS USER CHOICE", obj["diagnostic"])
 
         payload = make_payload(
-            roster=make_workers(7, roles=six_roles),
-            unit_count=7,
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
         )
-        obj = self.assertResult(run_gate(payload), 2, "blocked_cap")
-        self.assertEqual(obj["valid_worker_count"], 7)
-        self.assertEqual(len(obj["valid_workers"]), 7)
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["task_unit_count"], 13)
 
+        # Excluded entries do not pad or truncate the valid worker count.
         payload = make_payload(
-            roster=make_workers(6, roles=six_roles),
-            unit_count=6,
-        )
-        self.assertResult(run_gate(payload), 0, "pass")
-
-        payload = make_payload(
-            roster=make_workers(6, roles=six_roles)
+            roster=make_workers(12, roles=MIXED_ROLES)
             + [
                 make_excluded(
                     "reviewer",
-                    7,
+                    13,
                     active_turn=True,
                     delegation="working",
                     status="running",
                 )
             ],
-            unit_count=6,
+            unit_count=12,
         )
         obj = self.assertResult(run_gate(payload), 0, "pass")
-        self.assertEqual(obj["valid_worker_count"], 6)
+        self.assertEqual(obj["valid_worker_count"], 12)
         self.assertEqual(obj["excluded_count"], 1)
 
         payload = make_payload(
-            roster=make_workers(7, roles=six_roles)
+            roster=make_workers(13, roles=MIXED_ROLES)
             + [
                 make_excluded(
                     "reviewer",
-                    8,
+                    14,
                     active_turn=True,
                     delegation="working",
                     status="running",
                 ),
                 make_excluded(
                     "coordinator",
-                    9,
+                    15,
                     active_turn=True,
                     delegation="working",
                     status="running",
                 ),
             ],
-            unit_count=7,
+            unit_count=13,
         )
-        obj = self.assertResult(run_gate(payload), 2, "blocked_cap")
-        self.assertEqual(obj["valid_worker_count"], 7)
-        self.assertEqual(len(obj["valid_workers"]), 7)
+        obj = self.assertBlockedCap(run_gate(payload), 13)
         self.assertEqual(obj["excluded_count"], 2)
+        self.assertEqual(len(obj["valid_workers"]), 13)
 
     # ------------------------------------------------------------------
     # Writer default/base branch, worktree, owned paths
@@ -1126,24 +1168,33 @@ class RosterGateTests(unittest.TestCase):
         payload["roster"][0]["assignment"]["extra"] = "nope"
         self.assertInvalid(run_gate(payload), "SCHEMA_FIELD_MISMATCH")
 
-    def test_13_task_unit_coverage_4_5_6_and_insufficient_units(self):
+    def test_13_task_unit_coverage_3_to_12_and_insufficient_units(self):
         four_roles = ("writer", "writer", "test", "audit")
-        payload = make_payload(roster=make_workers(4, roles=four_roles), unit_count=4)
-        obj = self.assertResult(run_gate(payload), 0, "pass")
-        self.assertEqual(obj["valid_worker_count"], 4)
-        self.assertEqual(obj["task_unit_count"], 4)
-
         five_roles = ("writer", "writer", "writer", "test", "audit")
-        payload = make_payload(roster=make_workers(5, roles=five_roles), unit_count=5)
-        obj = self.assertResult(run_gate(payload), 0, "pass")
-        self.assertEqual(obj["valid_worker_count"], 5)
-        self.assertEqual(obj["task_unit_count"], 5)
+        for count, roles in (
+            (3, None),
+            (4, four_roles),
+            (5, five_roles),
+            (6, MIXED_ROLES),
+            (7, MIXED_ROLES),
+            (12, MIXED_ROLES),
+        ):
+            payload = make_payload(
+                roster=make_workers(count, roles=roles),
+                unit_count=count,
+            )
+            obj = self.assertResult(run_gate(payload), 0, "pass")
+            self.assertEqual(obj["valid_worker_count"], count)
+            self.assertEqual(obj["task_unit_count"], count)
+            self.assertEqual(len(obj["valid_workers"]), count)
 
-        six_roles = ("writer", "writer", "test", "audit")
-        payload = make_payload(roster=make_workers(6, roles=six_roles), unit_count=6)
-        obj = self.assertResult(run_gate(payload), 0, "pass")
-        self.assertEqual(obj["valid_worker_count"], 6)
-        self.assertEqual(obj["task_unit_count"], 6)
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["valid_worker_count"], 13)
+        self.assertEqual(obj["task_unit_count"], 13)
 
         payload = make_payload(roster=make_workers(4, roles=four_roles), unit_count=3)
         self.assertInvalid(run_gate(payload), "UNKNOWN_TASK_UNIT")
@@ -1152,23 +1203,63 @@ class RosterGateTests(unittest.TestCase):
         payload["roster"][3]["assignment"]["task_unit_id"] = "unit-01"
         self.assertInvalid(run_gate(payload), "DUPLICATE_TASK_UNIT")
 
-        payload = make_payload(roster=make_workers(7, roles=six_roles), unit_count=7)
-        obj = self.assertResult(run_gate(payload), 2, "blocked_cap")
-        self.assertEqual(obj["valid_worker_count"], 7)
-        self.assertEqual(obj["task_unit_count"], 7)
-
-        payload = make_payload(roster=make_workers(7, roles=six_roles), unit_count=6)
+        # 12 workers with only 11 matching units fails as invalid_input
+        # (unknown or duplicate unit), not pass or blocked_cap.
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=11,
+        )
         self.assertInvalid(run_gate(payload), "UNKNOWN_TASK_UNIT")
 
-        payload = make_payload(roster=make_workers(7, roles=six_roles), unit_count=6)
-        payload["roster"][6]["assignment"]["task_unit_id"] = "unit-01"
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=11,
+        )
+        payload["roster"][11]["assignment"]["task_unit_id"] = "unit-01"
         self.assertInvalid(run_gate(payload), "DUPLICATE_TASK_UNIT")
 
-        # Extra unused units above the one-per-worker floor are allowed.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        self.assertInvalid(run_gate(payload), "UNKNOWN_TASK_UNIT")
+
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][12]["assignment"]["task_unit_id"] = "unit-01"
+        self.assertInvalid(run_gate(payload), "DUPLICATE_TASK_UNIT")
+
+        # Extra unused units above the one-per-worker floor are allowed;
+        # task-unit arrays up to 16 stay accepted, >16 still reject.
         payload = make_payload(roster=make_workers(3), unit_count=4)
         obj = self.assertResult(run_gate(payload), 0, "pass")
         self.assertEqual(obj["valid_worker_count"], 3)
         self.assertEqual(obj["task_unit_count"], 4)
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(obj["task_unit_count"], 13)
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=16,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(obj["task_unit_count"], 16)
+
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=16,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["task_unit_count"], 16)
 
     # ------------------------------------------------------------------
     # Text acceptance / placeholders / multilingual / types
@@ -1751,10 +1842,8 @@ class RosterGateTests(unittest.TestCase):
                 "blocked_cap",
                 run_gate(
                     make_payload(
-                        roster=make_workers(
-                            7, roles=("writer", "writer", "test", "audit")
-                        ),
-                        unit_count=7,
+                        roster=make_workers(13, roles=MIXED_ROLES),
+                        unit_count=13,
                     )
                 ),
             ),
@@ -1775,31 +1864,90 @@ class RosterGateTests(unittest.TestCase):
         self.assertEqual(EXIT_FOR_STATUS["blocked_understaffed"], 2)
         self.assertEqual(EXIT_FOR_STATUS["pass"], 0)
         self.assertEqual(EXIT_FOR_STATUS["idle_ok"], 0)
+        self.assertEqual(MIN_WORKERS, 3)
+        self.assertEqual(MAX_WORKERS, 12)
+        self.assertEqual(MIN_TASK_UNITS, 3)
+        self.assertEqual(
+            NEXT_FOR_STATUS,
+            {
+                "pass": "proceed",
+                "idle_ok": "idle",
+                "blocked_understaffed": "delegate_distinct_tasks_or_ask_human",
+                "blocked_needs_user_choice": "ask_human_clarification",
+                "blocked_cap": "reduce_to_at_most_12",
+                "invalid_input": "fix_input",
+            },
+        )
 
     def test_27_caps_bounds_and_no_truncation_by_excluded_entries(self):
         payload = make_payload(
-            roster=make_workers(7, roles=("writer", "writer", "test", "audit"))
+            roster=make_workers(13, roles=MIXED_ROLES)
             + [
-                make_excluded("reviewer", 8, active_turn=True, delegation="working", status="running"),
+                make_excluded(
+                    "reviewer",
+                    14,
+                    active_turn=True,
+                    delegation="working",
+                    status="running",
+                ),
             ],
-            unit_count=7,
+            unit_count=13,
         )
-        obj = self.assertResult(run_gate(payload), 2, "blocked_cap")
-        self.assertEqual(obj["valid_worker_count"], 7)
-        self.assertEqual(len(obj["valid_workers"]), 7)
+        obj = self.assertBlockedCap(run_gate(payload), 13)
         self.assertEqual(obj["excluded_count"], 1)
+        self.assertEqual(obj["task_unit_count"], 13)
 
         payload = make_payload(
-            roster=make_workers(6, roles=("writer", "writer", "test", "audit"))
+            roster=make_workers(12, roles=MIXED_ROLES)
             + [
-                make_excluded("writer", 7),
-                make_excluded("reviewer", 8, active_turn=True, delegation="working", status="running"),
+                make_excluded("writer", 13),
+                make_excluded(
+                    "reviewer",
+                    14,
+                    active_turn=True,
+                    delegation="working",
+                    status="running",
+                ),
             ],
-            unit_count=6,
+            unit_count=12,
         )
         obj = self.assertResult(run_gate(payload), 0, "pass")
-        self.assertEqual(obj["valid_worker_count"], 6)
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(len(obj["valid_workers"]), 12)
         self.assertEqual(obj["excluded_count"], 2)
+
+        # 16 roster / task-unit entries are allowed; 17 reject before cap.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES)
+            + [
+                make_excluded("reviewer", 14, active_turn=True, delegation="working", status="running"),
+                make_excluded("coordinator", 15, active_turn=True, delegation="working", status="running"),
+                make_excluded("writer", 16),
+            ],
+            unit_count=13,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["excluded_count"], 3)
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES)
+            + [
+                make_excluded("reviewer", 13, active_turn=True, delegation="working", status="running"),
+                make_excluded("coordinator", 14, active_turn=True, delegation="working", status="running"),
+                make_excluded("writer", 15),
+                make_excluded(None, 16),
+            ],
+            unit_count=12,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(obj["excluded_count"], 4)
+
+        payload = make_payload(
+            roster=make_workers(17, roles=MIXED_ROLES),
+            unit_count=16,
+        )
+        self.assertInvalid(run_gate(payload), "TOO_MANY_ROSTER_ENTRIES")
 
         payload = make_payload()
         payload["roster"] = [
@@ -1809,6 +1957,12 @@ class RosterGateTests(unittest.TestCase):
 
         payload = make_payload()
         payload["task_units"] = make_task_units(17)
+        self.assertInvalid(run_gate(payload), "TOO_MANY_TASK_UNITS")
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            task_units=make_task_units(17),
+        )
         self.assertInvalid(run_gate(payload), "TOO_MANY_TASK_UNITS")
 
     def test_28_path_and_list_bounds_fail_closed(self):
@@ -1895,6 +2049,777 @@ class RosterGateTests(unittest.TestCase):
             self.assertNotIn("ui_status", entry)
         obj = self.assertResult(run_gate(payload), 0, "pass")
         self.assertEqual(obj["valid_worker_count"], 3)
+
+    # ------------------------------------------------------------------
+    # Min3/max12 policy contract: boundaries, exclusions, strictness
+    # ------------------------------------------------------------------
+    def test_30_live_policy_min3_max12_boundary_3_through_13_exact_native_exit(self):
+        for count in range(MIN_WORKERS, MAX_WORKERS + 1):
+            payload = make_payload(
+                roster=make_workers(count, roles=MIXED_ROLES),
+                unit_count=count,
+            )
+            result = run_gate(payload)
+            obj = self.assertResult(result, 0, "pass")
+            self.assertEqual(result[0], 0)
+            self.assertEqual(obj["valid_worker_count"], count)
+            self.assertEqual(len(obj["valid_workers"]), count)
+            self.assertEqual(obj["task_unit_count"], count)
+            self.assertEqual(obj["next_action"], "proceed")
+            self.assertNotIn("SQUAD VIOLATION", obj["diagnostic"])
+            self.assertNotIn("NEEDS USER CHOICE", obj["diagnostic"])
+
+        # 7 is explicitly inside the 3-12 band now.
+        payload = make_payload(
+            roster=make_workers(7, roles=MIXED_ROLES),
+            unit_count=7,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 7)
+
+        # 12 distinct all-writer workers with distinct branches, worktrees,
+        # and owned paths pass; fixture distinctness is asserted directly.
+        roster_12 = make_workers(12, roles=("writer",))
+        branches = [w["assignment"]["source"]["branch"] for w in roster_12]
+        worktrees = [w["assignment"]["source"]["worktree"] for w in roster_12]
+        owned = [
+            path
+            for w in roster_12
+            for path in w["assignment"]["source"]["owned_paths"]
+        ]
+        self.assertEqual(len(set(branches)), 12)
+        self.assertEqual(len(set(worktrees)), 12)
+        self.assertEqual(len(set(owned)), 12)
+        payload = make_payload(roster=roster_12, unit_count=12)
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(len(obj["valid_workers"]), 12)
+
+        # Default writer/test/audit mix at 12: read-only test/audit workers
+        # have distinct read_paths and no shared writer ownership collision.
+        roster_mixed = make_workers(12)
+        test_reads = [
+            w["assignment"]["source"]["read_paths"]
+            for w in roster_mixed
+            if w["role"]["kind"] == "test"
+        ]
+        audit_reads = [
+            w["assignment"]["source"]["read_paths"]
+            for w in roster_mixed
+            if w["role"]["kind"] == "audit"
+        ]
+        self.assertEqual(len(test_reads), 4)
+        self.assertEqual(len(audit_reads), 4)
+        self.assertEqual(
+            len({path for paths in test_reads for path in paths}), 4
+        )
+        self.assertEqual(
+            len({path for paths in audit_reads for path in paths}), 4
+        )
+        payload = make_payload(roster=roster_mixed, unit_count=12)
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+
+        # 13 valid workers with 13 distinct matching units: native exit 2,
+        # status blocked_cap, actual count 13, clear cap diagnostic.
+        for roles in (MIXED_ROLES, ("writer",), None):
+            payload = make_payload(
+                roster=make_workers(13, roles=roles),
+                unit_count=13,
+            )
+            result = run_gate(payload)
+            obj = self.assertBlockedCap(result, 13)
+            self.assertEqual(result[0], 2)
+            self.assertEqual(obj["status"], "blocked_cap")
+            self.assertEqual(obj["exit_code"], 2)
+            self.assertEqual(obj["valid_worker_count"], 13)
+            self.assertEqual(len(obj["valid_workers"]), 13)
+            self.assertEqual(obj["task_unit_count"], 13)
+            self.assertEqual(obj["next_action"], "reduce_to_at_most_12")
+            self.assertIn("13", obj["diagnostic"])
+            self.assertIn("> 12", obj["diagnostic"])
+            self.assertIn("at most 12", obj["diagnostic"])
+            self.assertNotIn("> 6", obj["diagnostic"])
+            self.assertNotIn("at most 6", obj["diagnostic"])
+
+    def test_31_precedence_error_before_cap_constraint_and_understaffed_idle(self):
+        # 12 + constraint -> invalid_input exit 3, not blocked_cap/pass.
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+            constraint=make_constraint(),
+        )
+        obj = self.assertInvalid(
+            run_gate(payload), "CONSTRAINT_CONTRADICTS_ROSTER"
+        )
+        self.assertEqual(obj["status"], "invalid_input")
+        self.assertEqual(obj["exit_code"], 3)
+        self.assertEqual(obj["next_action"], "fix_input")
+
+        # 7 + constraint -> same contradiction (7 is inside 3-12 now).
+        payload = make_payload(
+            roster=make_workers(7, roles=MIXED_ROLES),
+            unit_count=7,
+            constraint=make_constraint(),
+        )
+        self.assertInvalid(run_gate(payload), "CONSTRAINT_CONTRADICTS_ROSTER")
+
+        # 13 + constraint -> cap wins; constraint is not reported as invalid.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+            constraint=make_constraint(),
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["errors"], [])
+        self.assertEqual(obj["next_action"], "reduce_to_at_most_12")
+
+        # Schema/evaluation errors fail before cap precedence: an invalid
+        # 13th worker produces invalid_input exit 3, not blocked_cap.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        payload["roster"][12]["assignment"]["task_unit_id"] = "unit-01"
+        obj = self.assertInvalid(run_gate(payload), "DUPLICATE_TASK_UNIT")
+        self.assertEqual(obj["exit_code"], 3)
+
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        payload["roster"][12]["assignment"]["source"]["worktree"] = "/srv/wt-1"
+        payload["roster"][12]["assignment"]["source"]["owned_paths"] = [
+            "src/module_1.py"
+        ]
+        obj = self.assertInvalid(run_gate(payload), "DUPLICATE_WORKTREE")
+        self.assertIn(
+            "OVERLAPPING_OWNED_PATH",
+            [entry["code"] for entry in obj["errors"]],
+        )
+
+        # Understaffed 0/1/2 and legitimate idle 0 remain unchanged.
+        self.assertUnderstaffed(
+            run_gate(make_payload(roster=[], unit_count=0)), 0
+        )
+        self.assertUnderstaffed(
+            run_gate(
+                make_payload(
+                    roster=[make_worker(1, "writer")],
+                    unit_count=3,
+                )
+            ),
+            1,
+        )
+        self.assertUnderstaffed(
+            run_gate(
+                make_payload(
+                    roster=[make_worker(1, "writer"), make_worker(2, "test")],
+                    unit_count=3,
+                )
+            ),
+            2,
+        )
+        payload = make_payload(work_state="idle", coordinator_id=None)
+        obj = self.assertResult(run_gate(payload), 0, "idle_ok")
+        self.assertEqual(obj["valid_worker_count"], 0)
+
+    def test_32_twelve_and_thirteen_with_mixed_exclusions_precise_counts(self):
+        reviewer = make_excluded(
+            "reviewer", 13, active_turn=True, delegation="working", status="running"
+        )
+        coordinator = make_excluded(
+            "coordinator", 14, active_turn=True, delegation="working", status="running"
+        )
+        retired_writer = make_excluded("writer", 16)
+        coordinator_id_writer = make_excluded(
+            "writer",
+            16,
+            thread_id="coord-001",
+            active_turn=True,
+            delegation="working",
+            status="running",
+            assignment=None,
+        )
+
+        # 12 valid + 4 excluded = max 16 roster entries, still pass.
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES)
+            + [reviewer, coordinator, retired_writer, coordinator_id_writer],
+            unit_count=12,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(len(obj["valid_workers"]), 12)
+        self.assertEqual(obj["task_unit_count"], 12)
+        self.assertEqual(obj["excluded_count"], 4)
+        self.assertEqual(
+            {item["reason"] for item in obj["excluded"]},
+            {
+                "EXCLUDED_REVIEWER",
+                "EXCLUDED_COORDINATOR",
+                "INACTIVE",
+                "COORDINATOR_ID",
+            },
+        )
+        self.assertEqual(
+            {item["thread_id"] for item in obj["valid_workers"]},
+            {"thread-" + str(index).zfill(3) for index in range(1, 13)},
+        )
+
+        # 13 valid + 3 excluded = 16 entries: blocked_cap keeps count 13 and
+        # reports excluded entries precisely without truncation.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES)
+            + [reviewer, coordinator, retired_writer],
+            unit_count=13,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["task_unit_count"], 13)
+        self.assertEqual(obj["excluded_count"], 3)
+        self.assertEqual(
+            {item["reason"] for item in obj["excluded"]},
+            {"EXCLUDED_REVIEWER", "EXCLUDED_COORDINATOR", "INACTIVE"},
+        )
+
+        # Single exclusion kinds never pad 12 valid workers into a cap breach.
+        single_exclusions = (
+            (
+                make_excluded(
+                    "reviewer", 13, active_turn=True, delegation="working", status="running"
+                ),
+                "EXCLUDED_REVIEWER",
+            ),
+            (
+                make_excluded(
+                    "coordinator", 13, active_turn=True, delegation="working", status="running"
+                ),
+                "EXCLUDED_COORDINATOR",
+            ),
+            (
+                make_excluded(
+                    "captain", 13, active_turn=True, delegation="working", status="running"
+                ),
+                "EXCLUDED_CAPTAIN",
+            ),
+            (make_excluded("writer", 13), "INACTIVE"),
+            (make_excluded(None, 13), "UNKNOWN_ROLE"),
+            (
+                make_excluded(
+                    "writer",
+                    13,
+                    thread_id="coord-001",
+                    active_turn=True,
+                    delegation="working",
+                    status="running",
+                    assignment=None,
+                ),
+                "COORDINATOR_ID",
+            ),
+            (
+                make_excluded(
+                    "reviewer", 13, active_turn=False, delegation="none", status="retired"
+                ),
+                "EXCLUDED_REVIEWER",
+            ),
+        )
+        for exclusion, expected_reason in single_exclusions:
+            payload = make_payload(
+                roster=make_workers(12, roles=MIXED_ROLES) + [exclusion],
+                unit_count=12,
+            )
+            obj = self.assertResult(run_gate(payload), 0, "pass")
+            self.assertEqual(obj["valid_worker_count"], 12)
+            self.assertEqual(obj["excluded_count"], 1)
+            self.assertEqual(obj["excluded"][0]["reason"], expected_reason)
+            self.assertEqual(obj["next_action"], "proceed")
+
+        # 13 valid + one reviewer is still blocked_cap, never pass.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES)
+            + [
+                make_excluded(
+                    "reviewer", 14, active_turn=True, delegation="working", status="running"
+                )
+            ],
+            unit_count=13,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["excluded_count"], 1)
+        self.assertEqual(obj["excluded"][0]["reason"], "EXCLUDED_REVIEWER")
+
+    def test_33_adversarial_types_booleans_numbers_duplicate_keys_and_forged_12_13(self):
+        def payload12():
+            return make_payload(
+                roster=make_workers(12, roles=MIXED_ROLES),
+                unit_count=12,
+            )
+
+        # Malformed/wrong types at the 12-worker boundary fail closed.
+        mutations = (
+            ("activeTurn string", lambda p: p["roster"][11].__setitem__("activeTurn", "true")),
+            ("activeTurn list", lambda p: p["roster"][11].__setitem__("activeTurn", [])),
+            ("role string", lambda p: p["roster"][11].__setitem__("role", "writer")),
+            ("role kind bool", lambda p: p["roster"][11]["role"].__setitem__("kind", True)),
+            ("role kind list", lambda p: p["roster"][11]["role"].__setitem__("kind", ["writer"])),
+            ("delegation bool", lambda p: p["roster"][11].__setitem__("delegation", True)),
+            ("status bool", lambda p: p["roster"][11].__setitem__("status", False)),
+            ("thread_id bool", lambda p: p["roster"][11].__setitem__("thread_id", True)),
+            ("assignment list", lambda p: p["roster"][11].__setitem__("assignment", [])),
+            ("source string", lambda p: p["roster"][11]["assignment"].__setitem__("source", "bad")),
+            (
+                "owned_paths string",
+                lambda p: p["roster"][9]["assignment"]["source"].__setitem__(
+                    "owned_paths", "src/module_10.py"
+                ),
+            ),
+            (
+                "read_paths string",
+                lambda p: p["roster"][2]["assignment"]["source"].__setitem__(
+                    "read_paths", "tests/check_3.py"
+                ),
+            ),
+            ("roster object", lambda p: p.__setitem__("roster", {"thread-001": "worker"})),
+            ("task_units object", lambda p: p.__setitem__("task_units", {"unit-01": "goal"})),
+            ("grant bool", lambda p: p.__setitem__("grant", True)),
+            ("constraint bool", lambda p: p.__setitem__("constraint", True)),
+        )
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                payload = payload12()
+                mutate(payload)
+                self.assertInvalid(run_gate(payload), "INVALID_TYPE")
+
+        # Actual JSON booleans are accepted only where schema requires bool;
+        # false grant booleans fail as INVALID_GRANT.
+        payload = payload12()
+        payload["roster"][0]["activeTurn"] = False
+        payload["roster"][0]["delegation"] = "none"
+        payload["roster"][0]["status"] = "retired"
+        payload["roster"][0]["assignment"] = None
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 11)
+        self.assertEqual(obj["excluded_count"], 1)
+        self.assertEqual(obj["excluded"][0]["reason"], "INACTIVE")
+
+        for field in ("authorized", "delegation_allowed"):
+            payload = payload12()
+            payload["grant"][field] = False
+            self.assertInvalid(run_gate(payload), "INVALID_GRANT")
+
+        # All JSON numbers and nonfinite constants fail even at 12/13.
+        raw12 = json.dumps(payload12(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        number_cases = (
+            (b'"activeTurn":true', b'"activeTurn":1'),
+            (b'"authorized":true', b'"authorized":1.5'),
+            (b'"thread_id":"thread-001"', b'"thread_id":42'),
+            (b'"branch":"worker-branch-1"', b'"branch":-3'),
+        )
+        for original, replacement in number_cases:
+            with self.subTest(number=original):
+                self.assertIn(original, raw12)
+                self.assertInvalid(
+                    run_gate_bytes(raw12.replace(original, replacement, 1)),
+                    "JSON_NUMBER_NOT_ALLOWED",
+                )
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            broken = raw12.replace(
+                b'"activeTurn":true', b'"activeTurn":' + constant, 1
+            )
+            self.assertInvalid(run_gate_bytes(broken), "JSON_CONSTANT_NOT_ALLOWED")
+        self.assertInvalid(run_gate_bytes(raw12[:-1]), "MALFORMED_JSON")
+
+        duplicate_cases = (
+            (
+                b'"schema":"ultraswarmit.roster_gate.v1"',
+                b'"schema":"ultraswarmit.roster_gate.v1","schema":"ultraswarmit.roster_gate.v1"',
+            ),
+            (b'"activeTurn":true', b'"activeTurn":true,"activeTurn":true'),
+            (
+                b'"task_unit_id":"unit-01"',
+                b'"task_unit_id":"unit-01","task_unit_id":"unit-01"',
+            ),
+            (
+                b'"branch":"worker-branch-1"',
+                b'"branch":"worker-branch-1","branch":"worker-branch-1"',
+            ),
+            (b'"id":"unit-01"', b'"id":"unit-01","id":"unit-01"'),
+            (b'"kind":"writer"', b'"kind":"writer","kind":"writer"'),
+        )
+        for original, duplicate in duplicate_cases:
+            with self.subTest(duplicate=original):
+                self.assertIn(original, raw12)
+                self.assertInvalid(
+                    run_gate_bytes(raw12.replace(original, duplicate, 1)),
+                    "DUPLICATE_JSON_KEY",
+                )
+
+        # Forged/inconsistent 13th entries and mixed liveness fail closed as
+        # invalid_input exit 3, never blocked_cap or pass.
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["status"] = "completed"
+        obj = self.assertInvalid(run_gate(payload), "INCONSISTENT_LIVENESS")
+        self.assertEqual(obj["status"], "invalid_input")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["thread_id"] = "thread-001"
+        self.assertInvalid(run_gate(payload), "DUPLICATE_WORKER_ID")
+
+        payload = payload12()
+        payload["roster"].append(
+            make_excluded(
+                None,
+                13,
+                active_turn=True,
+                delegation="working",
+                status="running",
+                assignment=None,
+            )
+        )
+        self.assertInvalid(run_gate(payload), "UNKNOWN_ROLE")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        self.assertInvalid(run_gate(payload), "UNKNOWN_TASK_UNIT")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["assignment"]["task_unit_id"] = "unit-01"
+        self.assertInvalid(run_gate(payload), "DUPLICATE_TASK_UNIT")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["assignment"]["source"]["branch"] = "worker-branch-1"
+        self.assertInvalid(run_gate(payload), "DUPLICATE_BRANCH")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["assignment"]["source"]["worktree"] = "/srv/wt-1"
+        payload["roster"][12]["assignment"]["source"]["owned_paths"] = [
+            "src/module_13.py"
+        ]
+        self.assertInvalid(run_gate(payload), "DUPLICATE_WORKTREE")
+
+        payload = payload12()
+        payload["roster"].append(make_worker(13, "writer"))
+        payload["task_units"] = make_task_units(13)
+        payload["roster"][12]["ui_status"] = "idle"
+        self.assertInvalid(run_gate(payload), "UI_STATUS_CONTRADICTION")
+
+        payload = payload12()
+        payload["roster"].append(
+            make_excluded(
+                "writer",
+                13,
+                active_turn=False,
+                delegation="none",
+                status="retired",
+                ui_status="running",
+            )
+        )
+        self.assertInvalid(run_gate(payload), "UI_STATUS_CONTRADICTION")
+
+    def test_34_ownership_worktree_branch_path_boundaries_at_12_and_13(self):
+        # 13 all-writer workers with distinct branches/worktrees/paths still
+        # fail only on cap (blocked_cap count 13).
+        payload = make_payload(
+            roster=make_workers(13, roles=("writer",)),
+            unit_count=13,
+        )
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["task_unit_count"], 13)
+
+        # 12 writers with distinct ownership pass.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+
+        # 12 writers: shared branch across distinct worktrees fails.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][1]["assignment"]["source"]["branch"] = "worker-branch-1"
+        self.assertInvalid(run_gate(payload), "DUPLICATE_BRANCH")
+
+        # 12 writers: same literal worktree fails even with non-overlapping
+        # owned files.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][1]["assignment"]["source"]["worktree"] = "/srv/wt-1"
+        payload["roster"][1]["assignment"]["source"]["owned_paths"] = [
+            "src/module_2.py"
+        ]
+        self.assertInvalid(run_gate(payload), "DUPLICATE_WORKTREE")
+
+        # 12 writers: same worktree + overlapping owned path reports both.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][1]["assignment"]["source"]["worktree"] = "/srv/wt-1"
+        payload["roster"][1]["assignment"]["source"]["owned_paths"] = [
+            "src/module_1.py"
+        ]
+        obj = self.assertInvalid(run_gate(payload), "DUPLICATE_WORKTREE")
+        self.assertIn(
+            "OVERLAPPING_OWNED_PATH",
+            [entry["code"] for entry in obj["errors"]],
+        )
+
+        # 12 writers: same repo-relative owned path in separate worktrees is
+        # allowed because ownership is worktree-local.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][1]["assignment"]["source"]["owned_paths"] = [
+            "src/module_1.py"
+        ]
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+
+        # Nested overlapping owned paths within one writer fail.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][11]["assignment"]["source"]["owned_paths"] = [
+            "src/module_12.py",
+            "src/module_12.py/nested.py",
+        ]
+        self.assertInvalid(run_gate(payload), "OVERLAPPING_OWNED_PATH")
+
+        # 13 writers with a collision fail as invalid_input before cap.
+        payload = make_payload(
+            roster=make_workers(13, roles=("writer",)),
+            unit_count=13,
+        )
+        payload["roster"][12]["assignment"]["source"]["branch"] = "worker-branch-1"
+        obj = self.assertInvalid(run_gate(payload), "DUPLICATE_BRANCH")
+        self.assertEqual(obj["status"], "invalid_input")
+
+        # Branch equal to default branch (casefold) fails at boundary.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][0]["assignment"]["source"]["branch"] = "MAIN"
+        self.assertInvalid(run_gate(payload), "BRANCH_IS_DEFAULT_BRANCH")
+
+        # Worktree equal repository_path fails.
+        payload = make_payload(
+            roster=make_workers(12, roles=("writer",)),
+            unit_count=12,
+        )
+        payload["roster"][0]["assignment"]["source"]["worktree"] = "/srv/project"
+        self.assertInvalid(run_gate(payload), "WORKTREE_IS_REPOSITORY")
+
+        # Path traversal, wildcard, absolute, empty, duplicate, and 17-path
+        # list failures at the 12-worker boundary.
+        for paths, code in (
+            (["../escape.py"], "INVALID_PATH"),
+            (["/absolute.py"], "INVALID_PATH"),
+            (["src/*.py"], "INVALID_PATH"),
+            ([], "INVALID_SOURCE"),
+            (
+                ["src/module_12.py", "src/module_12.py"],
+                "DUPLICATE_PATH_IN_SOURCE",
+            ),
+            (
+                ["src/file_" + str(index) + ".py" for index in range(1, 18)],
+                "INVALID_SOURCE",
+            ),
+        ):
+            with self.subTest(paths=paths):
+                payload = make_payload(
+                    roster=make_workers(12, roles=("writer",)),
+                    unit_count=12,
+                )
+                payload["roster"][11]["assignment"]["source"][
+                    "owned_paths"
+                ] = list(paths)
+                self.assertInvalid(run_gate(payload), code)
+
+        # Read-only test/audit boundaries at 12 workers: duplicate or empty
+        # read_paths fail, and role/source-shape swaps fail closed.
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][2]["assignment"]["source"]["read_paths"] = [
+            "tests/check_3.py",
+            "tests/check_3.py",
+        ]
+        self.assertInvalid(run_gate(payload), "DUPLICATE_PATH_IN_SOURCE")
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][2]["assignment"]["source"]["read_paths"] = []
+        self.assertInvalid(run_gate(payload), "INVALID_SOURCE")
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][2]["assignment"]["source"] = make_source("writer", 3)
+        self.assertInvalid(run_gate(payload), "SCHEMA_FIELD_MISMATCH")
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][9]["assignment"]["source"] = make_source("test", 10)
+        self.assertInvalid(run_gate(payload), "SCHEMA_FIELD_MISMATCH")
+
+    def test_35_idle_sixteen_excluded_and_cap_output_bounds(self):
+        roster = [make_excluded("reviewer", index) for index in range(1, 17)]
+        payload = make_payload(
+            work_state="idle", coordinator_id=None, roster=roster
+        )
+        obj = self.assertResult(run_gate(payload), 0, "idle_ok")
+        self.assertEqual(obj["valid_worker_count"], 0)
+        self.assertEqual(obj["excluded_count"], 16)
+        self.assertEqual(obj["task_unit_count"], 0)
+        self.assertIn("IDLE", obj["diagnostic"])
+
+        payload = make_payload(work_state="idle", coordinator_id=None)
+        payload["roster"] = [
+            make_excluded("reviewer", index) for index in range(1, 18)
+        ]
+        self.assertInvalid(run_gate(payload), "TOO_MANY_ROSTER_ENTRIES")
+
+        # 16 valid workers / 16 units at max arrays -> blocked_cap count 16,
+        # all IDs bounded, deterministic output.
+        payload = make_payload(
+            roster=make_workers(16, roles=MIXED_ROLES),
+            unit_count=16,
+        )
+        first = run_gate(payload)
+        obj = self.assertBlockedCap(first, 16)
+        self.assertEqual(obj["task_unit_count"], 16)
+        self.assertEqual(len(obj["valid_workers"]), 16)
+        self.assertNotIn(b"Traceback", first[2])
+        raw = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        second = run_gate_bytes(raw)
+        self.assertResult(second, 2, "blocked_cap")
+        self.assertEqual(first[2], second[2])
+
+    def test_36_optional_ui_status_semantics_at_12_and_13(self):
+        # Absent/null/matching ui_status is not required or inferred at 12.
+        for ui_status in (_UNSET, None, "running"):
+            payload = make_payload(
+                roster=make_workers(12, roles=MIXED_ROLES),
+                unit_count=12,
+            )
+            if ui_status is not _UNSET:
+                payload["roster"][0]["ui_status"] = ui_status
+            obj = self.assertResult(run_gate(payload), 0, "pass")
+            self.assertEqual(obj["valid_worker_count"], 12)
+
+        # Explicit contradiction on any active worker fails closed at 12.
+        for ui_status in ("inactive", "idle", "completed", "paused"):
+            payload = make_payload(
+                roster=make_workers(12, roles=MIXED_ROLES),
+                unit_count=12,
+            )
+            payload["roster"][11]["ui_status"] = ui_status
+            obj = self.assertInvalid(
+                run_gate(payload), "UI_STATUS_CONTRADICTION"
+            )
+            self.assertEqual(
+                [entry["reason"] for entry in obj["excluded"]],
+                ["UI_STATUS_CONTRADICTION"],
+            )
+
+        # Inactive excluded entries may carry non-running ui_status; a
+        # supplied "running" contradiction fails closed.
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES)
+            + [
+                make_excluded(
+                    "writer",
+                    13,
+                    active_turn=False,
+                    delegation="none",
+                    status="retired",
+                    ui_status="idle",
+                )
+            ],
+            unit_count=12,
+        )
+        obj = self.assertResult(run_gate(payload), 0, "pass")
+        self.assertEqual(obj["valid_worker_count"], 12)
+        self.assertEqual(obj["excluded_count"], 1)
+        self.assertEqual(obj["excluded"][0]["reason"], "INACTIVE")
+
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES)
+            + [
+                make_excluded(
+                    "writer",
+                    13,
+                    active_turn=False,
+                    delegation="none",
+                    status="retired",
+                    ui_status="running",
+                )
+            ],
+            unit_count=12,
+        )
+        self.assertInvalid(run_gate(payload), "UI_STATUS_CONTRADICTION")
+
+        # 13 with consistent ui_status remains blocked_cap; a supplied
+        # contradiction at 13 fails as invalid_input before cap.
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        payload["roster"][12]["ui_status"] = "running"
+        obj = self.assertBlockedCap(run_gate(payload), 13)
+        self.assertEqual(obj["excluded_count"], 0)
+
+        payload = make_payload(
+            roster=make_workers(13, roles=MIXED_ROLES),
+            unit_count=13,
+        )
+        payload["roster"][12]["ui_status"] = "paused"
+        obj = self.assertInvalid(run_gate(payload), "UI_STATUS_CONTRADICTION")
+        self.assertEqual(obj["status"], "invalid_input")
+
+        # Type strictness for optional ui_status at the 12-worker boundary.
+        for value, code in (
+            (True, "INVALID_TYPE"),
+            ("bad status", "INVALID_STATE"),
+        ):
+            payload = make_payload(
+                roster=make_workers(12, roles=MIXED_ROLES),
+                unit_count=12,
+            )
+            payload["roster"][0]["ui_status"] = value
+            self.assertInvalid(run_gate(payload), code)
+        payload = make_payload(
+            roster=make_workers(12, roles=MIXED_ROLES),
+            unit_count=12,
+        )
+        payload["roster"][0]["ui_status"] = 1
+        self.assertInvalid(run_gate(payload), "JSON_NUMBER_NOT_ALLOWED")
 
 
 if __name__ == "__main__":
