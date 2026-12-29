@@ -78,6 +78,18 @@ to legitimate idle is required, not a violation. Closeout, commit, review, and
 CI already permitted by current policy may finish without inventing new
 background work, infinite review slots, or an infinite async wake.
 
+### Policy cap 12 and local limits
+
+ULTRASWARMIT policy for active work is **minimum 3 and maximum 12** valid
+active countable workers. The cap of 12 is a roster-policy limit only, not a
+throughput guarantee or a universal platform cap. Local factory/executor
+defaults and limits are separate: for example `MAX_SPAWNS_PER_CALL=6` per
+call, `MAX_LIVE_CHILDREN=20`, and default executor `MAX_PARALLEL_CHILDREN=4`
+are local defaults/limits, not ULTRASWARMIT policy caps or universal hard
+caps, and provider/server quota is unknown here. Obey actual local, host, and
+provider limits; never use the 12 cap to bypass them or claim 12-worker
+throughput.
+
 ### Model, effort, and context settings for delegated work
 
 When the host/tool accepts them for new writers and independent reviewers, use
@@ -148,7 +160,9 @@ fabricating `main`.
   `null` or valid ID), `block_namespace` (bounded lowercase namespace),
   `constraint` (active: `null` or exact
   `{kind:"no_genuine_three_way_split", detail:<bounded text>}`; idle: `null`),
-  `task_units` (array, max 16), and `roster` (array, max 16).
+  `task_units` (array, max 16), and `roster` (array, max 16); these strict
+  container bounds remain sufficient for 12 valid workers/12 units and allow
+  13–16 valid entries to reach `blocked_cap`.
 - Each task unit has exact keys `id`, `goal`, `expected_evidence`; IDs and
   normalized goals must be unique/valid, with bounded nonempty declared text.
   For an active pass/cap roster, there must be at least one distinct valid task
@@ -156,9 +170,10 @@ fabricating `main`.
   units (required units = `max(3, valid_worker_count)` once at least three
   workers are valid). Below three valid workers the understaffed/user-choice
   block takes precedence; a caller cannot pad units by repeating roles or
-  inventing workers. For 4/4 and 5/5 workers/units, every worker references a
-  distinct matching `task_unit_id`. Fewer units than workers/unknown unit IDs
-  fail closed.
+  inventing workers. For every eligible roster of at least three valid
+  workers (for example 3/3 through 12/12 workers/units, and 13/13 which then
+  hits the cap), every worker references a distinct matching `task_unit_id`.
+  Fewer units than workers/unknown unit IDs fail closed.
 - Each roster entry has exact required keys `thread_id`, `role`, `activeTurn`,
   `delegation`, `status`, `assignment`; optional `ui_status` is allowed only as
   an explicitly supplied separate observation (absent/`null` = unknown). No
@@ -212,14 +227,16 @@ fabricating `main`.
 Schema/evaluation errors always fail first (`invalid_input`, exit 3, no workers
 counted). After validation passes, use this deterministic hierarchy:
 
-1. **`blocked_cap` (exit 2, next `reduce_to_at_most_6`)** — active work with
-   more than 6 distinct valid workers. This takes precedence over a declared
-   constraint: 7 valid workers + `no_genuine_three_way_split` still returns
-   `blocked_cap` with the actual valid count (never truncate to 3 or hide the
-   cap). All valid workers report bounded IDs; task coverage must still meet
-   the per-worker requirement or a validation error fails first.
+1. **`blocked_cap` (exit 2, next `reduce_to_at_most_12`)** — active work with
+   more than 12 distinct valid workers. This takes precedence over a declared
+   constraint: 13 valid workers + `no_genuine_three_way_split` still returns
+   `blocked_cap` with the actual valid count (never truncate to 3 or 12 or
+   hide the cap). Its diagnostic is
+   `SQUAD CAP VIOLATION: <N> real workers > 12. Next: reduce to at most 12 distinct meaningful workers; no product edits.`
+   All valid workers report bounded IDs; task coverage must still meet the
+   per-worker requirement or a validation error fails first.
 2. **`invalid_input` with `CONSTRAINT_CONTRADICTS_ROSTER` (exit 3)** — active
-   3–6 valid workers with an explicit `no_genuine_three_way_split` constraint.
+   3–12 valid workers with an explicit `no_genuine_three_way_split` constraint.
    This never passes and never overrides a valid roster; remove the invalid
    constraint or correct the declared roster/constraint.
 3. **`blocked_needs_user_choice` (exit 2, next `ask_human_clarification`)** —
@@ -237,7 +254,7 @@ counted). After validation passes, use this deterministic hierarchy:
    task discovery, clarification, and bounded delegation (`warp.spawn` or an
    appropriate explicit work request) are permitted; **no product edits**,
    serial substitute work, or pretending future jobs are active.
-5. **`pass` (exit 0, next `proceed`)** — active work with 3–6 valid distinct
+5. **`pass` (exit 0, next `proceed`)** — active work with 3–12 valid distinct
    workers, matching distinct task units, and no schema/consistency error.
 6. **`idle_ok` (exit 0, next `idle`)** — `work_state: "idle"` with no active
    countable workers and no task units/grant/constraint. Inactive/excluded
@@ -278,9 +295,11 @@ for a thread; not installed by this skill and not an OS auto hook):**
 > explicitly normalize actual observations and current human-authorized scope
 > into `ultraswarmit.roster_gate.v1` JSON and invoke the installed read-only
 > `scripts/roster_gate.py` with the bounded roster. Stop product edits on any
-> nonzero exit. When meaningful work is active, three to six valid active
-> countable workers and at least one distinct valid task unit per worker (min
-> three) are required; if fewer than three are valid and no typed
+> nonzero exit. When meaningful work is active, three to twelve valid active
+> countable workers (minimum three, maximum twelve) and at least one distinct
+> valid task unit per worker (min three) are required; more than twelve valid
+> countable workers is a cap blocker (`reduce_to_at_most_12`), and if fewer
+> than three are valid and no typed
 > `no_genuine_three_way_split` constraint is declared, emit exactly
 > `SQUAD VIOLATION: <N> real workers < 3. Next: delegate distinct bounded tasks or ask the human; no product edits.`
 > and only discover/clarify/delegate until filled. Never invent work or fake
@@ -312,14 +331,15 @@ with actual live state. Then:
    only the helper's validated active roster (bounded IDs/roles/task-unit/
    request identity) and bounded exclusions. Reviewers, coordinators, captains,
    coordinator ID matches, retired/completed/planned/future entries do not
-   count. Three to six validated distinct active workers pass; more than six is
-   a separate cap blocker; unavailable facts are unknown, not proof of activity.
+   count. Three to twelve validated distinct active workers pass; more than
+   twelve is a separate cap blocker; unavailable facts are unknown, not proof
+   of activity.
 3. On `blocked_understaffed`, visibly emit the exact strong diagnostic above
    (once) and focus only on task discovery, clarification, and bounded
    delegation. With one or two valid workers, delegate complementary bounded
    work instead of serializing all jobs. Favor three minimal useful workers; add
-   fourth through sixth only for evidence-backed independent tasks. Never
-   exceed six.
+   workers beyond three only for evidence-backed independent tasks, up to
+   twelve. Never exceed twelve.
 4. Three is the default minimum only while genuine new work can be delegated.
    If no useful three-way split exists, declare the explicit typed
    `no_genuine_three_way_split` constraint; for fewer than three workers the
@@ -402,7 +422,7 @@ After each completed integration or delivery, without inventing new scope:
    bounded quality work that passes the squad gate. Do not delay merge,
    acceptance, retirement, or final delivery for the roster.
 3. If remaining genuine work has at least three independent tasks, restaff to
-   three (up to six when justified) after re-running the gate. If fewer than
+   three (up to twelve when justified) after re-running the gate. If fewer than
    three useful tasks remain, explain the constraint and request a human
    decision for new development; continue permitted closeout/checks. If none
    remains, finish with zero workers and no violation diagnostic.
