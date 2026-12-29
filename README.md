@@ -548,10 +548,17 @@ assertions:
     `blocked_cap=6`, `invalid_input=231`; `stderr_nonempty=0`,
     `stdout_oversize=0`.
   - Symlink/FIFO tests ran and passed on that Linux host (no skips).
-- Post-update integrated native test counts for the 3–12 policy: **pending
-  coordinator integration run; no post-update test counts are claimed here.**
-  The coordinator will supply exact integrated native counts for a follow-up
-  README edit.
+- Post-update integrated native test counts for the 3–12 policy:
+  - Command:
+    `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests/test_roster_gate.py`
+  - Result: `Ran 36 tests in 26.448s — OK`; native test process exit code `0`
+    (`NATIVE_UNITTEST_RC=0`).
+  - Native CLI subprocess summary: `total=420`, `exit_0=75`, `exit_2=35`,
+    `exit_3=310`; typed statuses: `status_pass=68`, `status_idle_ok=7`,
+    `status_blocked_understaffed=12`, `status_blocked_needs_user_choice=4`,
+    `status_blocked_cap=19`, `status_invalid_input=310`;
+    `stderr_nonempty=0`, `stdout_oversize=0`.
+  - Symlink/FIFO tests ran and passed on this Linux host (no skips).
 
 What this does **not** prove: model adherence, global installation, existing
 threads refreshing, real worker liveness, real grant authenticity, source/
